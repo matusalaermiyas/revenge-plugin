@@ -17,10 +17,12 @@
 
     plugin.storage.platform ??= "desktop";
 
-    let unpatch;
+    const unpatches = [];
+    // Set when the next connect must send a fresh identify instead of resuming.
+    let forceIdentify = false;
 
     // TEMP diagnostics: what the plugin saw, shown from the settings screen.
-    const diag = { hadSessionAtLoad: null, opsSent: [], identifyBefore: null, identifyAfter: null, methods: null };
+    const diag = { hadSessionAtLoad: null, forcedReconnect: null, opsSent: [], identifyBefore: null, identifyAfter: null };
 
     function spoofProperties(properties) {
         const target = PLATFORMS[plugin.storage.platform] ?? PLATFORMS.desktop;
@@ -42,7 +44,7 @@
 
         // On Android `send` is an own property of the socket instance, not on its prototype.
         try {
-            unpatch = patcher.before("send", socket, (args) => {
+            unpatches.push(patcher.before("send", socket, (args) => {
                 const [op, data] = args;
                 if (diag.opsSent.length < 20) diag.opsSent.push(op);
                 if (op === IDENTIFY_OP) {
@@ -52,25 +54,40 @@
                     spoofProperties(data.properties);
                     diag.identifyAfter = { ...data.properties };
                 }
-            });
+            }));
+            // A resume keeps the original session's properties, so force one fresh identify.
+            unpatches.push(patcher.instead("_doResumeOrIdentify", socket, function (args, orig) {
+                if (!forceIdentify) return orig.apply(this, args);
+                forceIdentify = false;
+                return this._doIdentify();
+            }));
         } catch (e) {
             logger.error("Failed to patch gateway send", e);
             showToast("Spoof Device: failed to hook gateway");
             return;
         }
 
-        const fnNames = (o) => Object.getOwnPropertyNames(o).filter((k) => typeof o[k] === "function");
         diag.hadSessionAtLoad = Boolean(socket.sessionId);
-        diag.methods = { instance: fnNames(socket), proto: fnNames(Object.getPrototypeOf(socket)) };
 
-        // If the session already identified before the plugin loaded, a restart is needed.
+        // Android identifies via fast connect before plugins load, so reconnect to re-identify.
         if (socket.sessionId) {
-            showToast("Spoof Device: restart Discord to apply");
+            try {
+                forceIdentify = true;
+                socket.close();
+                socket.connect();
+                diag.forcedReconnect = "ok";
+            } catch (e) {
+                forceIdentify = false;
+                diag.forcedReconnect = String(e);
+                logger.error("Failed to reconnect gateway", e);
+                showToast("Spoof Device: restart Discord to apply");
+            }
         }
     }
 
     function onUnload() {
-        unpatch?.();
+        unpatches.forEach((u) => u());
+        unpatches.length = 0;
     }
 
     function Settings() {

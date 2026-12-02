@@ -3,7 +3,7 @@
     "description": "Show up as Desktop or Web instead of Mobile.",
     "authors": [{ "name": "Matusala" }],
     "main": "index.js",
-    "hash": "3",
+    "hash": "4",
     "vendetta": {
         "icon": "ic_monitor_24px"
     }
