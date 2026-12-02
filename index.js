@@ -3,7 +3,7 @@
 
     const { patcher, metro, storage, plugin, logger } = vendetta;
     const { findByStoreName } = metro;
-    const { React } = metro.common;
+    const { React, FluxDispatcher } = metro.common;
     const { showToast } = vendetta.ui.toasts;
     const { Forms } = vendetta.ui.components;
 
@@ -20,6 +20,7 @@
     const unpatches = [];
     // Set when the next connect must send a fresh identify instead of resuming.
     let forceIdentify = false;
+    let unsubscribeOpen = null;
 
     // TEMP diagnostics: what the plugin saw, shown from the settings screen.
     const diag = { hadSessionAtLoad: null, forcedReconnect: null, opsSent: [], identifyBefore: null, identifyAfter: null };
@@ -67,10 +68,9 @@
             return;
         }
 
-        diag.hadSessionAtLoad = Boolean(socket.sessionId);
-
-        // Android identifies via fast connect before plugins load, so reconnect to re-identify.
-        if (socket.sessionId) {
+        // Android's fast connect identifies natively, bypassing `send`, so reconnect once
+        // and force an identify from JS that the `send` patch can rewrite.
+        const reidentify = () => {
             try {
                 forceIdentify = true;
                 socket.close();
@@ -82,10 +82,28 @@
                 logger.error("Failed to reconnect gateway", e);
                 showToast("Spoof Device: restart Discord to apply");
             }
+        };
+
+        const established = socket.isSessionEstablished?.() ?? Boolean(socket.sessionId);
+        diag.hadSessionAtLoad = established;
+        if (established) {
+            reidentify();
+            return;
         }
+
+        // Not connected yet: wait for the native identify to finish, then redo it.
+        const onOpen = () => {
+            FluxDispatcher.unsubscribe("CONNECTION_OPEN", onOpen);
+            unsubscribeOpen = null;
+            if (!diag.identifyAfter) reidentify();
+        };
+        FluxDispatcher.subscribe("CONNECTION_OPEN", onOpen);
+        unsubscribeOpen = () => FluxDispatcher.unsubscribe("CONNECTION_OPEN", onOpen);
     }
 
     function onUnload() {
+        unsubscribeOpen?.();
+        unsubscribeOpen = null;
         unpatches.forEach((u) => u());
         unpatches.length = 0;
     }
