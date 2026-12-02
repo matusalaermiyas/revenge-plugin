@@ -21,8 +21,12 @@
     // Set when the next connect must send a fresh identify instead of resuming.
     let forceIdentify = false;
     let unsubscribeOpen = null;
-    // Whether an identify has been rewritten this session.
-    let spoofed = false;
+    // Whether the latest identify was rewritten, and the session it produced.
+    let identifySpoofed = false;
+    let spoofedSessionId = null;
+    // Consecutive reconnects that did not yield a spoofed session; capped to avoid a loop.
+    let failedRetries = 0;
+    const MAX_RETRIES = 2;
 
     function spoofProperties(properties) {
         const target = PLATFORMS[plugin.storage.platform] ?? PLATFORMS.desktop;
@@ -48,7 +52,7 @@
                 const [op, data] = args;
                 if (op === IDENTIFY_OP && data?.properties) {
                     spoofProperties(data.properties);
-                    spoofed = true;
+                    identifySpoofed = true;
                 }
             }));
             // A resume keeps the original session's properties, so force one fresh identify.
@@ -63,7 +67,7 @@
             return;
         }
 
-        // Android's fast connect identifies natively, bypassing `send`, so reconnect once
+        // Android's fast connect identifies natively, bypassing `send`, so reconnect
         // and force an identify from JS that the `send` patch can rewrite.
         const reidentify = () => {
             try {
@@ -77,20 +81,34 @@
             }
         };
 
-        const established = socket.isSessionEstablished?.() ?? Boolean(socket.sessionId);
-        if (established) {
-            reidentify();
-            return;
-        }
-
-        // Not connected yet: wait for the native identify to finish, then redo it.
+        // Runs for every new session, including fresh logins later in the app's life.
         const onOpen = () => {
-            FluxDispatcher.unsubscribe("CONNECTION_OPEN", onOpen);
-            unsubscribeOpen = null;
-            if (!spoofed) reidentify();
+            if (identifySpoofed) {
+                identifySpoofed = false;
+                spoofedSessionId = socket.sessionId;
+                failedRetries = 0;
+                return;
+            }
+            // Same session as the spoofed one (e.g. a resume): nothing to do.
+            if (socket.sessionId && socket.sessionId === spoofedSessionId) return;
+
+            if (failedRetries >= MAX_RETRIES) {
+                if (failedRetries === MAX_RETRIES) {
+                    failedRetries++;
+                    logger.error("Identify was not rewritten after retries; giving up.");
+                    showToast("Spoof Device: could not apply, restart Discord");
+                }
+                return;
+            }
+            failedRetries++;
+            reidentify();
         };
         FluxDispatcher.subscribe("CONNECTION_OPEN", onOpen);
         unsubscribeOpen = () => FluxDispatcher.unsubscribe("CONNECTION_OPEN", onOpen);
+
+        // Already connected at load: the current session came from the native identify.
+        const established = socket.isSessionEstablished?.() ?? Boolean(socket.sessionId);
+        if (established) onOpen();
     }
 
     function onUnload() {
