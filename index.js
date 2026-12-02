@@ -1,7 +1,7 @@
 (function () {
     "use strict";
 
-    const { patcher, metro, storage, plugin, logger } = vendetta;
+    const { patcher, metro, plugin, logger } = vendetta;
     const { findByStoreName } = metro;
     const { React, FluxDispatcher } = metro.common;
     const { showToast } = vendetta.ui.toasts;
@@ -21,9 +21,8 @@
     // Set when the next connect must send a fresh identify instead of resuming.
     let forceIdentify = false;
     let unsubscribeOpen = null;
-
-    // TEMP diagnostics: what the plugin saw, shown from the settings screen.
-    const diag = { hadSessionAtLoad: null, forcedReconnect: null, opsSent: [], identifyBefore: null, identifyAfter: null };
+    // Whether an identify has been rewritten this session.
+    let spoofed = false;
 
     function spoofProperties(properties) {
         const target = PLATFORMS[plugin.storage.platform] ?? PLATFORMS.desktop;
@@ -47,13 +46,9 @@
         try {
             unpatches.push(patcher.before("send", socket, (args) => {
                 const [op, data] = args;
-                if (diag.opsSent.length < 20) diag.opsSent.push(op);
-                if (op === IDENTIFY_OP) {
-                    diag.identifyBefore = data?.properties ? { ...data.properties } : Object.keys(data ?? {});
-                }
                 if (op === IDENTIFY_OP && data?.properties) {
                     spoofProperties(data.properties);
-                    diag.identifyAfter = { ...data.properties };
+                    spoofed = true;
                 }
             }));
             // A resume keeps the original session's properties, so force one fresh identify.
@@ -75,17 +70,14 @@
                 forceIdentify = true;
                 socket.close();
                 socket.connect();
-                diag.forcedReconnect = "ok";
             } catch (e) {
                 forceIdentify = false;
-                diag.forcedReconnect = String(e);
                 logger.error("Failed to reconnect gateway", e);
                 showToast("Spoof Device: restart Discord to apply");
             }
         };
 
         const established = socket.isSessionEstablished?.() ?? Boolean(socket.sessionId);
-        diag.hadSessionAtLoad = established;
         if (established) {
             reidentify();
             return;
@@ -95,7 +87,7 @@
         const onOpen = () => {
             FluxDispatcher.unsubscribe("CONNECTION_OPEN", onOpen);
             unsubscribeOpen = null;
-            if (!diag.identifyAfter) reidentify();
+            if (!spoofed) reidentify();
         };
         FluxDispatcher.subscribe("CONNECTION_OPEN", onOpen);
         unsubscribeOpen = () => FluxDispatcher.unsubscribe("CONNECTION_OPEN", onOpen);
@@ -111,21 +103,10 @@
     function Settings() {
         vendetta.storage.useProxy(plugin.storage);
         const { FormSection, FormRow, FormRadioRow } = Forms;
-        const diagRow = React.createElement(FormRow, {
-            key: "diag",
-            label: "Diagnostics",
-            onPress: () =>
-                vendetta.ui.alerts.showConfirmationAlert({
-                    title: "Spoof Device diagnostics",
-                    content: JSON.stringify(diag, null, 1),
-                    confirmText: "Close",
-                }),
-        });
-
         return React.createElement(
             FormSection,
             { title: "Show me as" },
-            [diagRow].concat(Object.entries(PLATFORMS).map(([key, { label }]) => {
+            Object.entries(PLATFORMS).map(([key, { label }]) => {
                 const selected = plugin.storage.platform === key;
                 // Fall back to a plain row with a check mark if Discord drops FormRadioRow.
                 return React.createElement(FormRadioRow ?? FormRow, {
@@ -137,7 +118,7 @@
                         showToast("Restart Discord to apply");
                     },
                 });
-            })),
+            }),
         );
     }
 
