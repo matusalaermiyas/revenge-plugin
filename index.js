@@ -37,12 +37,17 @@
             return;
         }
 
-        // Patch the prototype so reconnects that create a new socket are covered too.
-        const proto = Object.getPrototypeOf(socket);
-        unpatch = patcher.before("send", proto, (args) => {
-            const [op, data] = args;
-            if (op === IDENTIFY_OP && data?.properties) spoofProperties(data.properties);
-        });
+        // On Android `send` is an own property of the socket instance, not on its prototype.
+        try {
+            unpatch = patcher.before("send", socket, (args) => {
+                const [op, data] = args;
+                if (op === IDENTIFY_OP && data?.properties) spoofProperties(data.properties);
+            });
+        } catch (e) {
+            logger.error("Failed to patch gateway send", e);
+            showToast("Spoof Device: failed to hook gateway");
+            return;
+        }
 
         // If the session already identified before the plugin loaded, a restart is needed.
         if (socket.sessionId) {
