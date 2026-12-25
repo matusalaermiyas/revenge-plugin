@@ -1,9 +1,9 @@
 (function () {
     "use strict";
 
-    const { patcher, metro, plugin, logger } = vendetta;
+    const { patcher, metro, storage, plugin, logger } = vendetta;
     const { findByStoreName } = metro;
-    const { React, FluxDispatcher } = metro.common;
+    const { React } = metro.common;
     const { showToast } = vendetta.ui.toasts;
     const { Forms } = vendetta.ui.components;
 
@@ -17,16 +17,7 @@
 
     plugin.storage.platform ??= "desktop";
 
-    const unpatches = [];
-    // Set when the next connect must send a fresh identify instead of resuming.
-    let forceIdentify = false;
-    let unsubscribeOpen = null;
-    // Whether the latest identify was rewritten, and the session it produced.
-    let identifySpoofed = false;
-    let spoofedSessionId = null;
-    // Consecutive reconnects that did not yield a spoofed session; capped to avoid a loop.
-    let failedRetries = 0;
-    const MAX_RETRIES = 2;
+    let unpatch;
 
     function spoofProperties(properties) {
         const target = PLATFORMS[plugin.storage.platform] ?? PLATFORMS.desktop;
@@ -46,76 +37,21 @@
             return;
         }
 
-        // On Android `send` is an own property of the socket instance, not on its prototype.
-        try {
-            unpatches.push(patcher.before("send", socket, (args) => {
-                const [op, data] = args;
-                if (op === IDENTIFY_OP && data?.properties) {
-                    spoofProperties(data.properties);
-                    identifySpoofed = true;
-                }
-            }));
-            // A resume keeps the original session's properties, so force one fresh identify.
-            unpatches.push(patcher.instead("_doResumeOrIdentify", socket, function (args, orig) {
-                if (!forceIdentify) return orig.apply(this, args);
-                forceIdentify = false;
-                return this._doIdentify();
-            }));
-        } catch (e) {
-            logger.error("Failed to patch gateway send", e);
-            showToast("Spoof Device: failed to hook gateway");
-            return;
+        // Patch the prototype so reconnects that create a new socket are covered too.
+        const proto = Object.getPrototypeOf(socket);
+        unpatch = patcher.before("send", proto, (args) => {
+            const [op, data] = args;
+            if (op === IDENTIFY_OP && data?.properties) spoofProperties(data.properties);
+        });
+
+        // If the session already identified before the plugin loaded, a restart is needed.
+        if (socket.sessionId) {
+            showToast("Spoof Device: restart Discord to apply");
         }
-
-        // Android's fast connect identifies natively, bypassing `send`, so reconnect
-        // and force an identify from JS that the `send` patch can rewrite.
-        const reidentify = () => {
-            try {
-                forceIdentify = true;
-                socket.close();
-                socket.connect();
-            } catch (e) {
-                forceIdentify = false;
-                logger.error("Failed to reconnect gateway", e);
-                showToast("Spoof Device: restart Discord to apply");
-            }
-        };
-
-        // Runs for every new session, including fresh logins later in the app's life.
-        const onOpen = () => {
-            if (identifySpoofed) {
-                identifySpoofed = false;
-                spoofedSessionId = socket.sessionId;
-                failedRetries = 0;
-                return;
-            }
-            // Same session as the spoofed one (e.g. a resume): nothing to do.
-            if (socket.sessionId && socket.sessionId === spoofedSessionId) return;
-
-            if (failedRetries >= MAX_RETRIES) {
-                if (failedRetries === MAX_RETRIES) {
-                    failedRetries++;
-                    logger.error("Identify was not rewritten after retries; giving up.");
-                    showToast("Spoof Device: could not apply, restart Discord");
-                }
-                return;
-            }
-            failedRetries++;
-            reidentify();
-        };
-        FluxDispatcher.subscribe("CONNECTION_OPEN", onOpen);
-        unsubscribeOpen = () => FluxDispatcher.unsubscribe("CONNECTION_OPEN", onOpen);
-
-        // Already connected at load: the current session came from the native identify.
-        const established = socket.isSessionEstablished?.() ?? Boolean(socket.sessionId);
-        if (established) onOpen();
     }
 
     function onUnload() {
-        unsubscribeOpen?.();
-        unsubscribeOpen = null;
-        unpatches.forEach((u) => u());
-        unpatches.length = 0;
+        unpatch?.();
     }
 
     function Settings() {
